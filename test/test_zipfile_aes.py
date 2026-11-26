@@ -1,7 +1,10 @@
 import io
 import os
+import shutil
 import struct
+import tempfile
 import time
+import tracemalloc
 import unittest
 from random import randint, random
 
@@ -1235,6 +1238,433 @@ class LzmaTestZip64InSmallFiles(AbstractTestZip64InSmallFiles,
     encryption = zipfile_aes.WZ_AES
     encryption_kwargs = {'nbits': 128}
     pwd = b'this is a test password'
+
+
+# Named copies of the invariant byte fixtures used by WZAESKnownFileTests
+# above (they are defined inline there, per test). They are reproduced here
+# byte-for-byte so the verify-first tests can iterate over all of them.
+_KNOWN_GOOD_AE1 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00&[<ZC\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x01\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb9\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'&[<ZC\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x01\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_BAD_HMAC_AE1 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00&[<ZC\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x01\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb0\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'&[<ZC\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x01\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_BAD_HMAC_AE2 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00\x00\x00\x00\x00C\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x02\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb0\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'\x00\x00\x00\x00C\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x02\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_BAD_CRC_AE1 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00&[<0C\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x01\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb9\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'&[<0C\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x01\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_BAD_CRC_AE2 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00&[<0C\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x02\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb9\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'&[<0C\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x02\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_ZERO_CRC_AE2 = (
+    b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00\x00\x00\x00\x00C\x00\x00\x00'
+    b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x02\x00AE'
+    b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+    b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+    b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+    b'\xb9\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+    b'\x00\x00\x00\x00C\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+    b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+    b'\x02\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+    b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+)
+_KNOWN_PLAINTEXT = b'This is a test file for AES encryption.'
+_KNOWN_FIXTURES = {
+    'good_ae1': (_KNOWN_GOOD_AE1, True),
+    'zero_crc_ae2': (_KNOWN_ZERO_CRC_AE2, True),
+    'bad_hmac_ae1': (_KNOWN_BAD_HMAC_AE1, False),
+    'bad_hmac_ae2': (_KNOWN_BAD_HMAC_AE2, False),
+    'bad_crc_ae1': (_KNOWN_BAD_CRC_AE1, False),
+    'bad_crc_ae2': (_KNOWN_BAD_CRC_AE2, False),
+}
+
+
+@requires_pycrypto
+class WZAESVerifyFirstKnownFileTests(unittest.TestCase):
+    """verify_first=True against the invariant AES files.
+
+    The fixtures live in this module; these tests assert that verify-first
+    accepts exactly the members a normal read accepts and rejects the ones a
+    normal read rejects, but rejects them from open() instead of while
+    delivering plaintext.
+    """
+
+    def tearDown(self):
+        try:
+            unlink(TESTFN)
+        except FileNotFoundError:
+            pass
+
+    def _write(self, data):
+        fname = TESTFN
+        with open(fname, 'wb') as fp:
+            fp.write(data)
+        return fname
+
+    def test_known_good_matches_default(self):
+        for name in ('good_ae1', 'zero_crc_ae2'):
+            data, _ = _KNOWN_FIXTURES[name]
+            fname = self._write(data)
+            with zipfile_aes.AESZipFile(fname) as zipfp:
+                zf = zipfile_aes.AESZipFile(fname)
+                try:
+                    zf.setpassword(b'test')
+                    default = zf.read('test.txt')
+                finally:
+                    zf.close()
+                zipfp.setpassword(b'test')
+                verified = zipfp.read('test.txt', verify_first=True)
+            self.assertEqual(default, _KNOWN_PLAINTEXT, name)
+            self.assertEqual(verified, default, name)
+
+    def test_bad_hmac_rejected_before_any_plaintext(self):
+        for name in ('bad_hmac_ae1', 'bad_hmac_ae2'):
+            data, _ = _KNOWN_FIXTURES[name]
+            fname = self._write(data)
+            with zipfile_aes.AESZipFile(fname) as zipfp:
+                zipfp.setpassword(b'test')
+                with self.assertRaises(zipfile_aes.BadZipFile) as ctx:
+                    zipfp.open('test.txt', verify_first=True)
+                self.assertIn('Bad HMAC check', str(ctx.exception), name)
+
+    def test_bad_crc_rejected_before_any_plaintext(self):
+        for name in ('bad_crc_ae1', 'bad_crc_ae2'):
+            data, _ = _KNOWN_FIXTURES[name]
+            fname = self._write(data)
+            with zipfile_aes.AESZipFile(fname) as zipfp:
+                zipfp.setpassword(b'test')
+                with self.assertRaises(zipfile_aes.BadZipFile) as ctx:
+                    zipfp.open('test.txt', verify_first=True)
+                self.assertIn('Bad CRC-32', str(ctx.exception), name)
+
+    def test_bad_password_rejected_before_any_plaintext(self):
+        fname = self._write(_KNOWN_GOOD_AE1)
+        with zipfile_aes.AESZipFile(fname) as zipfp:
+            with self.assertRaises(RuntimeError):
+                zipfp.open('test.txt', pwd=b'wrong', verify_first=True)
+
+    def test_truncated_member_rejected(self):
+        # Physically truncate the archive after it has been parsed. The
+        # metadata is still in memory, but the member's ciphertext tail is gone.
+        # A default open would surface the damage only after handing out
+        # plaintext; verify-first must refuse before returning a handle.
+        fname = self._write(_KNOWN_GOOD_AE1)
+        zf = zipfile_aes.AESZipFile(fname)
+        try:
+            zf.setpassword(b'test')
+            # 30 (local header) + 8 (name) + 18 (salt/verify) + 5 of 39
+            # ciphertext bytes leaves the member badly truncated.
+            with open(fname, 'r+b') as fp:
+                fp.truncate(30 + 8 + 18 + 5)
+            with self.assertRaises(zipfile_aes.BadZipFile):
+                zf.open('test.txt', verify_first=True)
+        finally:
+            zf.close()
+
+    def test_default_mode_error_timing_unchanged(self):
+        # The default path still raises from read(), not open(); verify-first
+        # raises from open(). Both report the same error class.
+        for name in ('bad_hmac_ae1', 'bad_hmac_ae2', 'bad_crc_ae1',
+                     'bad_crc_ae2'):
+            data, _ = _KNOWN_FIXTURES[name]
+            fname = self._write(data)
+            with zipfile_aes.AESZipFile(fname) as zipfp:
+                zipfp.setpassword(b'test')
+                with self.assertRaises(zipfile_aes.BadZipFile):
+                    zipfp.read('test.txt')
+
+    def test_large_member_plaintext_never_escapes_on_bad_hmac(self):
+        # For a member larger than one internal read, the default path hands
+        # out plaintext before the HMAC check at EOF fails. Verify-first must
+        # refuse at open() and yield nothing. This is the core guarantee.
+        buf = io.BytesIO()
+        with zipfile_aes.AESZipFile(buf, 'w', compression=zipfile.ZIP_STORED) \
+                as zf:
+            zf.setpassword(b'test')
+            zf.setencryption(zipfile_aes.WZ_AES)
+            zf.writestr('big.bin', b'TOPSECRET-' * 40000)
+        data = bytearray(buf.getvalue())
+        cd = data.find(b'PK\x01\x02')
+        data[cd - 10] ^= 0xFF  # corrupt a byte of the 10-byte HMAC tag
+        bad = bytes(data)
+
+        with zipfile_aes.AESZipFile(io.BytesIO(bad)) as zf:
+            zf.setpassword(b'test')
+            handle = zf.open('big.bin')
+            leaked = 0
+            try:
+                while True:
+                    chunk = handle.read(64 * 1024)
+                    if not chunk:
+                        break
+                    leaked += len(chunk)
+            except zipfile_aes.BadZipFile:
+                pass
+            handle.close()
+        self.assertGreater(leaked, 0)  # documents the default-mode leak
+
+        with zipfile_aes.AESZipFile(io.BytesIO(bad)) as zf:
+            zf.setpassword(b'test')
+            with self.assertRaises(zipfile_aes.BadZipFile):
+                zf.open('big.bin', verify_first=True)
+
+    def test_accepts_zipinfo_and_read_helper(self):
+        fname = self._write(_KNOWN_GOOD_AE1)
+        with zipfile_aes.AESZipFile(fname) as zipfp:
+            zipfp.setpassword(b'test')
+            info = zipfp.getinfo('test.txt')
+            with zipfp.open(info, verify_first=True) as fh:
+                self.assertTrue(fh.readable())
+                self.assertTrue(fh.seekable())
+                self.assertEqual(fh.read(4), _KNOWN_PLAINTEXT[:4])
+                fh.seek(0)
+                self.assertEqual(fh.read(), _KNOWN_PLAINTEXT)
+            self.assertEqual(
+                zipfp.read('test.txt', verify_first=True), _KNOWN_PLAINTEXT)
+
+
+@requires_pycrypto
+class WZAESVerifyFirstRoundTripTests(unittest.TestCase):
+    """Default and verify-first reads agree over generated archives."""
+
+    pwd = b'round trip'
+
+    def _archive(self, compression, payload, nbits=256, version=None):
+        buf = io.BytesIO()
+        kwargs = {}
+        if version is not None:
+            kwargs['force_wz_aes_version'] = version
+        with zipfile_aes.AESZipFile(buf, 'w', compression=compression) as zf:
+            zf.setpassword(self.pwd)
+            zf.setencryption(zipfile_aes.WZ_AES, nbits=nbits, **kwargs)
+            zf.writestr('target.bin', payload)
+            zf.writestr('neighbour.bin', os.urandom(1000))
+        return buf.getvalue()
+
+    def test_sizes_and_settings(self):
+        sizes = (0, 1, 20, 21, 4095, 4096, 4097, 200000)
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for size in sizes:
+                payload = os.urandom(size)
+                for nbits in (128, 192, 256):
+                    for version in (None, 1, 2):
+                        data = self._archive(
+                            compression, payload, nbits, version)
+                        with zipfile_aes.AESZipFile(io.BytesIO(data)) as zf:
+                            zf.setpassword(self.pwd)
+                            default = zf.read('target.bin')
+                            verified = zf.read(
+                                'target.bin', verify_first=True)
+                        self.assertEqual(default, payload)
+                        self.assertEqual(verified, payload)
+
+    def test_middle_seeks(self):
+        payload = bytes((i * 11 + 5) % 256 for i in range(200000))
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            data = self._archive(compression, payload)
+            with zipfile_aes.AESZipFile(io.BytesIO(data)) as zf:
+                zf.setpassword(self.pwd)
+                with zf.open('target.bin', verify_first=True) as fh:
+                    for pos in (100000, 5, 199990, 70000, 0, 123456):
+                        fh.seek(pos)
+                        self.assertEqual(
+                            fh.read(16), payload[pos:pos + 16], pos)
+                    for _ in range(10):
+                        fh.seek(0)
+                        self.assertEqual(fh.read(5), payload[:5])
+                        fh.seek(len(payload) - 10)
+                        self.assertEqual(fh.read(10), payload[-10:])
+
+
+@requires_pycrypto
+class WZAESVerifyFirstIsolationTests(unittest.TestCase):
+    """The handle returned by verify_first must only serve verified bytes."""
+
+    pwd = b'verify first pwd'
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        self.payload = bytes((i * 7 + 3) % 256 for i in range(300000))
+        with zipfile_aes.AESZipFile(
+                self.path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.setpassword(self.pwd)
+            zf.setencryption(zipfile_aes.WZ_AES)
+            zf.writestr('member.bin', self.payload)
+
+    def tearDown(self):
+        try:
+            unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+    def test_external_truncation_does_not_affect_handle(self):
+        zf = zipfile_aes.AESZipFile(self.path)
+        zf.setpassword(self.pwd)
+        try:
+            handle = zf.open('member.bin', verify_first=True)
+            with open(self.path, 'r+b') as f:
+                f.truncate(100)
+            self.assertEqual(handle.read(), self.payload)
+            handle.seek(0)
+            self.assertEqual(handle.read(10), self.payload[:10])
+            handle.close()
+        finally:
+            zf.close()
+
+    def test_external_overwrite_does_not_affect_seeks(self):
+        zf = zipfile_aes.AESZipFile(self.path)
+        zf.setpassword(self.pwd)
+        try:
+            handle = zf.open('member.bin', verify_first=True)
+            with open(self.path, 'r+b') as f:
+                f.seek(0)
+                f.write(b'\x00' * 4096)
+            for pos in (0, 150000, 5, 299990, 123456, 1):
+                handle.seek(pos)
+                expected = self.payload[pos:pos + 16]
+                self.assertEqual(handle.read(16), expected, pos)
+            handle.seek(0)
+            self.assertEqual(handle.read(), self.payload)
+            handle.close()
+        finally:
+            zf.close()
+
+
+@requires_pycrypto
+class WZAESVerifyFirstMemoryTests(unittest.TestCase):
+    """Memory stays bounded while large members are streamed."""
+
+    pwd = b'memory test'
+    chunk = 64 * 1024
+    limit = 8 * 1024 * 1024
+
+    def _roundtrip(self, compression, size):
+        data = os.urandom(size)
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with zipfile_aes.AESZipFile(
+                    path, 'w', compression=compression) as zf:
+                zf.setpassword(self.pwd)
+                zf.setencryption(zipfile_aes.WZ_AES)
+                zf.writestr('big.bin', data)
+            tmpdir = tempfile.mkdtemp()
+            try:
+                zf = zipfile_aes.AESZipFile(path, verify_tempdir=tmpdir)
+                zf.setpassword(self.pwd)
+                try:
+                    tracemalloc.start()
+                    try:
+                        base = tracemalloc.get_traced_memory()[0]
+                        handle = zf.open('big.bin', verify_first=True)
+                        read = 0
+                        while True:
+                            block = handle.read(self.chunk)
+                            if not block:
+                                break
+                            read += len(block)
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                    self.assertEqual(read, size)
+                    self.assertLessEqual(peak - base, self.limit)
+                    handle.close()
+                finally:
+                    zf.close()
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+        finally:
+            unlink(path)
+
+    def test_streams_with_bounded_memory(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            self._roundtrip(compression, 8 * 1024 * 1024)
+            self._roundtrip(compression, 64 * 1024 * 1024)
+
+
+@requires_pycrypto
+class WZAESVerifyFirstSpoolTests(unittest.TestCase):
+    """The verify-first spool must never hold plaintext."""
+
+    pwd = b'spool pwd'
+    marker = b'UNMISTAKABLE-PLAINTEXT-MARKER'
+
+    def test_spool_holds_ciphertext_only(self):
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        tmpdir = tempfile.mkdtemp()
+        try:
+            with zipfile_aes.AESZipFile(
+                    path, 'w', compression=zipfile.ZIP_STORED) as zf:
+                zf.setpassword(self.pwd)
+                zf.setencryption(zipfile_aes.WZ_AES)
+                zf.writestr('plain.bin', self.marker * 500)
+            zf = zipfile_aes.AESZipFile(path, verify_tempdir=tmpdir)
+            zf.setpassword(self.pwd)
+            try:
+                handle = zf.open('plain.bin', verify_first=True)
+                spooled = os.listdir(tmpdir)
+                self.assertTrue(spooled)
+                for name in spooled:
+                    with open(os.path.join(tmpdir, name), 'rb') as f:
+                        self.assertNotIn(self.marker, f.read())
+                self.assertEqual(handle.read(), self.marker * 500)
+                handle.close()
+                # Closing the handle releases the spool.
+                self.assertEqual(os.listdir(tmpdir), [])
+            finally:
+                zf.close()
+        finally:
+            unlink(path)
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

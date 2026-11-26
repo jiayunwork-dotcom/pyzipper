@@ -8,6 +8,7 @@ pyzipper.egg-info
 .coverage
 .coverage.*
 @test*
+.deps/
 
 # auto generated doc files
 docs/api/

@@ -13,6 +13,7 @@ import shutil
 import struct
 import binascii
 import threading
+import tempfile
 
 if sys.version_info[0:2] < (3, 6):
     import pathlib
@@ -56,6 +57,11 @@ error = BadZipfile = BadZipFile      # Pre-3.2 compatibility names
 ZIP64_LIMIT = (1 << 31) - 1
 ZIP_FILECOUNT_LIMIT = (1 << 16) - 1
 ZIP_MAX_COMMENT = (1 << 16) - 1
+
+# Size of the plaintext chunks pulled from a verified member by the
+# verification pass. It bounds both the transient memory and the spool write
+# granularity of verify-first opens; it is not exposed to callers.
+VERIFY_FIRST_READ_SIZE = 1 << 16
 
 # constants for Zip file compression methods
 ZIP_STORED = 0
@@ -165,6 +171,21 @@ _FH_COMPRESSED_SIZE = 8
 _FH_UNCOMPRESSED_SIZE = 9
 _FH_FILENAME_LENGTH = 10
 _FH_EXTRA_FIELD_LENGTH = 11
+
+
+def _parse_local_header(data):
+    """Validate and unpack a local file header.
+
+    Shared by ``ZipExtFile`` and the verify-first path so both agree on where
+    a member's payload begins.
+    """
+    if len(data) != sizeFileHeader:
+        raise BadZipFile("Truncated file header")
+    fheader = struct.unpack(structFileHeader, data)
+    if fheader[_FH_SIGNATURE] != stringFileHeader:
+        raise BadZipFile("Bad magic number for file header")
+    return fheader
+
 
 # The "Zip64 end of central directory locator" structure, magic number, and size
 structEndArchive64Locator = "<4sLQL"
@@ -1117,6 +1138,163 @@ class _SharedFile:
             self._close(fileobj)
 
 
+class _VerifySpool:
+    """A private, named temporary file holding a verified member snapshot.
+
+    The spool only ever receives the archive's raw member bytes (local header,
+    encryption header, ciphertext and authentication tag). Decrypted or
+    decompressed data is never written to it. It is created with ``mkstemp`` so
+    that the file is private (mode 0600) and its name is observable, which
+    makes it possible to audit what the verify-first path puts on disk.
+    """
+
+    def __init__(self, directory=None, prefix='pyzipper-verify-'):
+        fd, name = tempfile.mkstemp(prefix=prefix, dir=directory)
+        self.name = name
+        try:
+            self._file = os.fdopen(fd, 'w+b')
+        except BaseException:
+            os.close(fd)
+            self._unlink()
+            raise
+
+    def _unlink(self):
+        try:
+            os.unlink(self.name)
+        except OSError:
+            pass
+
+    @property
+    def closed(self):
+        return self._file is None
+
+    def read(self, n=-1):
+        return self._file.read(n)
+
+    def write(self, data):
+        return self._file.write(data)
+
+    def seek(self, offset, whence=0):
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        return self._file.tell()
+
+    def seekable(self):
+        return True
+
+    def close(self):
+        fileobj = self._file
+        self._file = None
+        if fileobj is not None:
+            try:
+                fileobj.close()
+            finally:
+                self._unlink()
+
+    def __del__(self):
+        # The spool holds only ciphertext, but leaving named temporary files
+        # behind is still undesirable if a caller forgets to close the handle.
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class _SpoolFile:
+    """Read-only view over a verified member snapshot used by ZipExtFile."""
+
+    def __init__(self, spool):
+        self._spool = spool
+
+    def read(self, n=-1):
+        return self._spool.read(n)
+
+    def seek(self, offset, whence=0):
+        return self._spool.seek(offset, whence)
+
+    def tell(self):
+        return self._spool.tell()
+
+    def seekable(self):
+        return True
+
+    def close(self):
+        self._spool.close()
+
+
+class _TeeFile:
+    """Forwards reads from a member and copies the raw bytes to a spool.
+
+    Reads are capped to ``limit`` bytes, the exact size of the member record
+    as derived from its local header and the central directory. Trying to read
+    past that limit, or hitting the end of the underlying archive early, is
+    reported as a truncated member rather than silently pulling in bytes that
+    belong to a different member.
+
+    Only forward reads are allowed during the verification pass: the reader is
+    driven sequentially and any repositioning would break the assumption that
+    the spool is a prefix of the member.
+    """
+
+    def __init__(self, source, spool, limit):
+        self._source = source
+        self._spool = spool
+        self._limit = limit
+        self._offset = 0
+
+    @property
+    def remaining(self):
+        return self._limit - self._offset
+
+    def read(self, n=-1):
+        remaining = self.remaining
+        if remaining <= 0:
+            return b''
+        if n is None or n < 0:
+            want = remaining
+        else:
+            want = min(n, remaining)
+        if want == 0:
+            return b''
+        # Short reads are legal on some file-like objects, so keep asking
+        # until the requested amount arrives or the source is truly at EOF.
+        # Only an empty read means the member was truncated.
+        chunks = []
+        got = 0
+        while got < want:
+            data = self._source.read(want - got)
+            if not data:
+                break
+            chunks.append(data)
+            got += len(data)
+        if got < want:
+            self._offset += got
+            self._spool.write(b''.join(chunks))
+            raise BadZipFile(
+                "Truncated member data: expected %d bytes, got %d"
+                % (want, got))
+        self._offset += got
+        self._spool.write(b''.join(chunks))
+        return b''.join(chunks)
+
+    def tell(self):
+        return self._offset
+
+    def seek(self, offset, whence=0):
+        raise io.UnsupportedOperation(
+            "the verification pass reads members sequentially")
+
+    def seekable(self):
+        return False
+
+    def close(self):
+        source = self._source
+        self._source = None
+        if source is not None:
+            source.close()
+
+
 # Provide the tell method for unseekable stream
 class _Tellable:
     def __init__(self, fp):
@@ -1229,11 +1407,7 @@ class ZipExtFile(io.BufferedIOBase):
         """
         # Skip the file header:
         fheader = self._fileobj.read(sizeFileHeader)
-        if len(fheader) != sizeFileHeader:
-            raise BadZipFile("Truncated file header")
-        fheader = struct.unpack(structFileHeader, fheader)
-        if fheader[_FH_SIGNATURE] != stringFileHeader:
-            raise BadZipFile("Bad magic number for file header")
+        fheader = _parse_local_header(fheader)
 
         fname = self._fileobj.read(fheader[_FH_FILENAME_LENGTH])
         if fheader[_FH_EXTRA_FIELD_LENGTH]:
@@ -1691,7 +1865,8 @@ class ZipFile:
     zipwritefile_cls = _ZipWriteFile
 
     def __init__(self, file, mode="r", compression=ZIP_STORED, allowZip64=True,
-                 compresslevel=None, *, strict_timestamps=True):
+                 compresslevel=None, *, strict_timestamps=True,
+                 verify_tempdir=None):
         """Open the ZIP file with mode read 'r', write 'w', exclusive create
         'x', or append 'a'."""
         if mode not in ('r', 'w', 'x', 'a'):
@@ -1712,6 +1887,10 @@ class ZipFile:
         self.encryption_kwargs = None
         self._comment = b''
         self._strict_timestamps = strict_timestamps
+        # Directory for verify-first snapshots. None uses the system default.
+        if verify_tempdir is not None and sys.version_info[0:2] >= (3, 6):
+            verify_tempdir = os.fspath(verify_tempdir)
+        self._verify_first_tempdir = verify_tempdir
 
         # Check if we were passed a file-like object
         # os.PathLike and os.fspath were added in python 3.6
@@ -1960,12 +2139,13 @@ class ZipFile:
         self._comment = comment
         self._didModify = True
 
-    def read(self, name, pwd=None):
+    def read(self, name, pwd=None, *, verify_first=False):
         """Return file bytes (as a string) for name."""
-        with self.open(name, "r", pwd) as fp:
+        with self.open(name, "r", pwd, verify_first=verify_first) as fp:
             return fp.read()
 
-    def open(self, name, mode="r", pwd=None, *, force_zip64=False):
+    def open(self, name, mode="r", pwd=None, *, force_zip64=False,
+             verify_first=False):
         """Return file-like object for 'name'.
 
         name is a string for the file name within the ZIP file, or a ZipInfo
@@ -1980,9 +2160,18 @@ class ZipFile:
         2 GiB, pass force_zip64 to use the ZIP64 format, which can handle large
         files.  If the size is known in advance, it is best to pass a ZipInfo
         instance for name, with zinfo.file_size set.
+
+        verify_first is only meaningful when reading. When true, the whole
+        member is authenticated before the method returns; see the
+        ``AESZipFile`` documentation for the supported encryption and
+        compression schemes.
         """
         if mode not in {"r", "w"}:
             raise ValueError('open() requires mode "r" or "w"')
+        if verify_first and mode != 'r':
+            raise ValueError(
+                "verify_first=True is only supported when reading "
+                '(mode="r")')
         if not self.fp:
             raise ValueError(
                 "Attempt to use ZIP archive that was already closed")
@@ -2012,7 +2201,125 @@ class ZipFile:
                              "is an open writing handle on it. "
                              "Close the writing handle before trying to read.")
 
+        if verify_first:
+            return self._open_to_read_verified(mode, zinfo, pwd)
+
         return self._open_to_read(mode, zinfo, pwd)
+
+    def _open_to_read_verified(self, mode, zinfo, pwd):
+        """Open a member, authenticating the whole member before returning.
+
+        The regular ``_open_to_read`` hands the caller a stream that only
+        discovers corruption (a bad HMAC or CRC) once the end of the member is
+        reached, by which point plaintext has already been delivered. This
+        mode performs a full verification pass first and then returns a handle
+        over a verified snapshot of the member.
+
+        The pass drives the *same* reader class as a normal read, from the
+        *same* shared-file object, so member location, byte boundaries,
+        decompression and integrity checks cannot diverge from the default
+        path. A tee records the raw member bytes the reader consumes (local
+        header, encryption header, ciphertext and authentication tag; never
+        plaintext) into a private temporary spool. When the pass succeeds the
+        spool is rewound and handed to a fresh reader. That reader only reads
+        the verified snapshot, so later changes to the archive cannot leak
+        into it, and any backward seek is served from the spool.
+
+        Subclasses opt in by overriding ``_verify_first_check_supported``.
+
+        Cost model (see also ``AESZipFile.open``):
+
+        * Opening costs one complete decrypt/decompress pass over the member
+          plus a write of its raw (encrypted) bytes to the spool. A subsequent
+          full read costs a second pass, now served from local disk.
+        * Memory is bounded by the chunk size, independent of member size: no
+          plaintext is ever accumulated in memory or on disk.
+        * A backward seek replays the member from its start, exactly as
+          ``ZipExtFile`` does today, but from the spool rather than from the
+          archive. Forward seeks within the spool use the reader's buffered
+          window and are cheap.
+        * Disk use is the member's compressed size plus headers, held until
+          the returned handle is closed. Legitimate large members are not
+          rejected; only the spool's disk space is needed.
+        """
+        self._verify_first_check_supported(zinfo)
+        spool = _VerifySpool(directory=self._verify_first_tempdir)
+        try:
+            self._run_verification_pass(mode, zinfo, pwd, spool)
+            spool.seek(0)
+            reader = self.zipextfile_cls(
+                _SpoolFile(spool), mode, zinfo, True, pwd)
+        except BaseException:
+            spool.close()
+            raise
+        return reader
+
+    def _verify_first_check_supported(self, zinfo):
+        raise NotImplementedError(
+            "verify_first=True is not supported by %s"
+            % self.__class__.__name__)
+
+    def _member_record_size(self, shared, zinfo):
+        """Return the byte length of a member's raw record.
+
+        The record runs from the start of the local file header through the
+        end of the encrypted payload and its authentication tag. The local
+        header is parsed with the same helper used by ``ZipExtFile`` so the
+        two cannot disagree about where the member's data begins; the payload
+        length comes from the central directory, which is where the reader
+        takes its own boundaries from.
+
+        ``shared`` is the same ``_SharedFile`` handed to the reader, so this
+        probe observes the archive through the shared lock and returns the
+        stream to the member's start.
+        """
+        if zinfo.compress_size is None or zinfo.compress_size < 0:
+            raise BadZipFile(
+                "Invalid compressed size for file %r" % zinfo.filename)
+        start = shared.seek(zinfo.header_offset)
+        try:
+            fheader = _parse_local_header(shared.read(sizeFileHeader))
+            name_extra = (fheader[_FH_FILENAME_LENGTH]
+                          + fheader[_FH_EXTRA_FIELD_LENGTH])
+        finally:
+            shared.seek(start)
+        return sizeFileHeader + name_extra + zinfo.compress_size
+
+    def _run_verification_pass(self, mode, zinfo, pwd, spool):
+        """Read the member to EOF through the normal reader, teeing raw bytes.
+
+        Raises ``BadZipFile`` for a bad HMAC/CRC, a truncated member, or a
+        member whose record does not end exactly where its sizes say it
+        should; a wrong password surfaces as ``RuntimeError`` from the
+        decrypter, exactly as on the default path.
+        """
+        self._fileRefCnt += 1
+        shared = _SharedFile(self.fp, zinfo.header_offset,
+                             self._fpclose, self._lock,
+                             lambda: self._writing)
+        tee = None
+        try:
+            record_size = self._member_record_size(shared, zinfo)
+            tee = _TeeFile(shared, spool, record_size)
+            reader = self.zipextfile_cls(tee, mode, zinfo, True, pwd)
+            try:
+                while reader.read(VERIFY_FIRST_READ_SIZE):
+                    pass
+            finally:
+                reader.close()
+            if tee.remaining:
+                raise BadZipFile(
+                    "Truncated member data for %r: %d bytes missing"
+                    % (zinfo.filename, tee.remaining))
+            if spool.tell() != record_size:
+                raise BadZipFile(
+                    "Member %r does not end where its sizes indicate"
+                    % (zinfo.filename,))
+        finally:
+            if tee is not None:
+                tee.close()
+            else:
+                shared.close()
 
     def _open_to_read(self, mode, zinfo, pwd):
         # Open for reading:

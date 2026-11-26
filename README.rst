@@ -35,9 +35,62 @@ Usage
        my_secrets = zf.read('test.txt')
 
 
+Verified reads (``verify_first``)
+---------------------------------
+
+A normal read of an AES-encrypted member only discovers a corrupt HMAC (or,
+for AE-1, a bad CRC) when it reaches the end of the member. Until then the
+already-decrypted plaintext has been handed to the caller. When the plaintext
+is going straight into a parser, that is usually too late.
+
+Pass ``verify_first=True`` to ``open()`` or ``read()`` to authenticate the
+whole member *before* the handle is returned:
+
+.. code-block:: python
+
+   with pyzipper.AESZipFile('secrets.zip') as zf:
+       zf.setpassword(secret_password)
+       with zf.open('config.json', verify_first=True) as fh:
+           config = json.load(fh)          # only ever sees verified plaintext
+
+If the password is wrong, the HMAC does not match, the applicable CRC does not
+match, or the member is truncated, ``open()`` raises immediately
+(``RuntimeError`` for a bad password, ``BadZipFile`` otherwise) and no
+plaintext is produced. The returned handle supports ``read``, ``seek`` and
+``tell``; it serves the member from a verified snapshot, so later writes or
+truncation of the archive through another handle cannot change what it
+returns.
+
+How it works and what it costs:
+
+* ``open(..., verify_first=True)`` performs one full decrypt/decompress pass
+  over the member, then copies the member's *raw* bytes (ciphertext and the
+  authentication tag, never plaintext) into a private temporary file. A
+  subsequent complete read is a second pass, served from that file.
+* Memory use is bounded by a fixed chunk size regardless of member size; a
+  64 MiB member can be streamed in 64 KiB reads with only a few hundred KiB
+  of transient allocations. Large members are not rejected.
+* Backward ``seek`` replays the member from its start, as the underlying
+  ``ZipExtFile`` does, but from the snapshot rather than the archive, so an
+  external truncation cannot be read through. Forward seeks inside the
+  reader's buffer are cheap.
+* Disk use equals the member's compressed size plus its headers, and lasts
+  until the returned handle is closed. The snapshot is created with
+  ``mkstemp`` (mode ``0600``) in the system temp directory, or in
+  ``verify_tempdir`` if given to the constructor:
+
+  .. code-block:: python
+
+     zf = pyzipper.AESZipFile('secrets.zip', verify_tempdir='/secure/tmp')
+
+This mode currently supports AE-1 and AE-2 members compressed with
+``ZIP_STORED`` or ``ZIP_DEFLATED``. Other combinations raise
+``NotImplementedError``; the default read path is unaffected and keeps its
+existing behaviour, including when errors are reported.
+
+
 CRC32 Values
 ------------
-
 From pyzipper v0.4.0 onwards, no CRC32 values are included in the file headers
 by default. Prior to v0.4.0 (2026-05-13), a bug resulted in CRC32 values
 erroneously being included for small files (<20 uncompressed bytes).

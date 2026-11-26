@@ -9,7 +9,9 @@ from Cryptodome import Random
 
 from .zipfile import (
     ZIP_BZIP2,
+    ZIP_DEFLATED,
     ZIP_LZMA,
+    ZIP_STORED,
     BadZipFile,
     BaseZipDecrypter,
     ZipFile,
@@ -404,12 +406,30 @@ class AESZipFile(ZipFile):
     zipinfo_cls = AESZipInfo
     zipextfile_cls = AESZipExtFile
 
+    # Compression methods whose members verify-first supports for now.
+    verify_first_compress_types = (ZIP_STORED, ZIP_DEFLATED)
+
     def __init__(self, *args, **kwargs):
         encryption = kwargs.pop('encryption', None)
         encryption_kwargs = kwargs.pop('encryption_kwargs', None)
         super().__init__(*args, **kwargs)
         self.encryption = encryption
         self.encryption_kwargs = encryption_kwargs
+
+    def _verify_first_check_supported(self, zinfo):
+        if zinfo.wz_aes_version is None:
+            raise NotImplementedError(
+                "verify_first=True is only supported for %s encrypted "
+                "members; %r is not encrypted" % (WZ_AES, zinfo.filename))
+        if zinfo.wz_aes_version not in (WZ_AES_V1, WZ_AES_V2):
+            raise NotImplementedError(
+                "verify_first=True does not support %s vendor version %r "
+                "for %r" % (WZ_AES, zinfo.wz_aes_version, zinfo.filename))
+        if zinfo.compress_type not in self.verify_first_compress_types:
+            raise NotImplementedError(
+                "verify_first=True supports ZIP_STORED and ZIP_DEFLATED "
+                "members; %r uses compression type %r"
+                % (zinfo.filename, zinfo.compress_type))
 
     def get_encrypter(self):
         if self.encryption == WZ_AES:

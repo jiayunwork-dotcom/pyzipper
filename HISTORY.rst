@@ -2,6 +2,17 @@
 History
 =======
 
+Unreleased
+----------
+* Add ``verify_first=True`` to ``AESZipFile.open()``/``read()``. When set, the
+  whole member is authenticated (WinZip AES HMAC, plus the version-appropriate
+  CRC) before a handle is returned, so callers that hand plaintext to a parser
+  never see unverified data. Supports AE-1 and AE-2 members compressed with
+  ``ZIP_STORED`` or ``ZIP_DEFLATED``. The verified member is served from a
+  ciphertext-only temporary snapshot, so later writes or truncation of the
+  archive cannot change what the handle returns. The default path is
+  unchanged, including when errors are reported.
+
 0.4.0 (2026-05-13)
 ------------------
 * Update package to use pyproject.toml
