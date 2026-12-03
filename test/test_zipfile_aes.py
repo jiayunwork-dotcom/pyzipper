@@ -2,13 +2,15 @@ import io
 import os
 import shutil
 import struct
+import sys
 import tempfile
 import time
 import tracemalloc
 import unittest
 from random import randint, random
+from unittest import mock
 
-from test.support import unlink
+from test.support import unlink, script_helper
 from .test_zipfile import (
     TESTFN, TESTFN2, Unseekable, get_files, requires_bz2, requires_zlib, requires_lzma,
 )
@@ -1665,6 +1667,472 @@ class WZAESVerifyFirstSpoolTests(unittest.TestCase):
         finally:
             unlink(path)
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@requires_pycrypto
+class WZAESTransactionalAppendTests(unittest.TestCase):
+    """Batched, all-or-nothing appends to an existing AES ZIP archive.
+
+    AESZipFile(path, mode, transactional_append=True) stages one batch of
+    new members per appender; commit_append() publishes the batch
+    atomically, and anything short of a commit leaves the previously
+    committed version visible to other handles.
+    """
+
+    # The invariant archive used by
+    # WZAESKnownFileTests.test_decrypt_known_good: a single AES member
+    # 'test.txt' encrypted with password b'test'.
+    KNOWN_GOOD = (
+        b'PK\x03\x04\x14\x00\x01\x00c\x00\x00\x00!\x00&[<ZC\x00\x00\x00'
+        b'\'\x00\x00\x00\x08\x00\x0b\x00test.txt\x01\x99\x07\x00\x01\x00AE'
+        b'\x03\x00\x00\xe5G\xf2Z"[\xd0\xce\x96\xb7\xb3\xf6\x85\x8f|\x05'
+        b'\xa9\xdaBGz:!\xde\xa6\x9a\xb7\x81A\x8e\x82\xfd)6|\x84\xf93\x0ecU'
+        b'\xa7\x07v\xe19\x18A\x94GmQ\xc5Y\x12\xb0\x05=\xbb\xd2\x9bi\x873'
+        b'\xb9\xbd\xf1PK\x01\x02\x14\x03\x14\x00\x01\x00c\x00\x00\x00!\x00'
+        b'&[<ZC\x00\x00\x00\'\x00\x00\x00\x08\x00\x0b\x00\x00\x00\x00\x00'
+        b'\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00test.txt\x01\x99\x07\x00'
+        b'\x01\x00AE\x03\x00\x00PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00'
+        b'A\x00\x00\x00t\x00\x00\x00\x00\x00'
+    )
+    KNOWN_GOOD_PASSWORD = b'test'
+    KNOWN_GOOD_CONTENT = b'This is a test file for AES encryption.'
+    BATCH_PASSWORD = b'batch secret'
+
+    def setUp(self):
+        with open(TESTFN, "wb") as fp:
+            fp.write(self.KNOWN_GOOD)
+
+    def tearDown(self):
+        for fname in (TESTFN, TESTFN2):
+            try:
+                unlink(fname)
+            except FileNotFoundError:
+                pass
+
+    def open_appender(self, **kwargs):
+        zf = zipfile_aes.AESZipFile(
+            TESTFN, 'a', transactional_append=True, **kwargs)
+        zf.setpassword(self.BATCH_PASSWORD)
+        zf.setencryption(zipfile_aes.WZ_AES, nbits=256)
+        return zf
+
+    def assert_old_version_visible(self, zf):
+        self.assertEqual(zf.namelist(), ['test.txt'])
+        zf.setpassword(self.KNOWN_GOOD_PASSWORD)
+        self.assertEqual(zf.read('test.txt'), self.KNOWN_GOOD_CONTENT)
+
+    def test_rejects_unsupported_modes(self):
+        for mode in ('w', 'x'):
+            with self.assertRaises(ValueError):
+                zipfile_aes.AESZipFile(
+                    TESTFN, mode, transactional_append=True)
+
+    def test_rejects_file_objects(self):
+        with self.assertRaises(ValueError):
+            zipfile_aes.AESZipFile(
+                io.BytesIO(self.KNOWN_GOOD), 'r', transactional_append=True)
+        with open(TESTFN, 'rb') as fp:
+            with self.assertRaises(ValueError):
+                zipfile_aes.AESZipFile(fp, 'a', transactional_append=True)
+
+    def test_missing_file_raises(self):
+        with self.assertRaises(FileNotFoundError):
+            zipfile_aes.AESZipFile(TESTFN2, 'a', transactional_append=True)
+
+    def test_not_a_zip_raises(self):
+        with open(TESTFN2, 'wb') as fp:
+            fp.write(b'this is not a zip file at all')
+        with self.assertRaises(zipfile.BadZipFile):
+            zipfile_aes.AESZipFile(TESTFN2, 'a', transactional_append=True)
+
+    def test_append_and_commit_publishes_whole_batch(self):
+        with open(TESTFN2, 'wb') as fp:
+            fp.write(b'from file')
+        zf = self.open_appender()
+        try:
+            zf.writestr('logs/1.log', b'one')
+            with zf.open('logs/2.log', 'w') as handle:
+                handle.write(b'two')
+            zf.write(TESTFN2, 'logs/3.log')
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        # A plain AESZipFile opens the committed archive; the old member
+        # was not copied and still reads as before.
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(
+                zf.namelist(),
+                ['test.txt', 'logs/1.log', 'logs/2.log', 'logs/3.log'])
+            self.assertEqual(zf.getinfo('test.txt').header_offset, 0)
+            self.assertEqual(
+                zf.read('test.txt', pwd=self.KNOWN_GOOD_PASSWORD),
+                self.KNOWN_GOOD_CONTENT)
+            self.assertEqual(
+                zf.read('logs/1.log', pwd=self.BATCH_PASSWORD), b'one')
+            self.assertEqual(
+                zf.read('logs/2.log', pwd=self.BATCH_PASSWORD), b'two')
+            self.assertEqual(
+                zf.read('logs/3.log', pwd=self.BATCH_PASSWORD), b'from file')
+
+    def test_write_requires_password(self):
+        zf = zipfile_aes.AESZipFile(TESTFN, 'a', transactional_append=True)
+        try:
+            zf.setencryption(zipfile_aes.WZ_AES)
+            with self.assertRaises(RuntimeError):
+                zf.writestr('a.txt', b'x')
+            with self.assertRaises(RuntimeError):
+                zf.open('b.txt', 'w')
+        finally:
+            zf.close()
+
+    def test_write_requires_aes_encryption(self):
+        zf = zipfile_aes.AESZipFile(TESTFN, 'a', transactional_append=True)
+        try:
+            zf.setpassword(self.BATCH_PASSWORD)
+            with self.assertRaises(RuntimeError):
+                zf.writestr('a.txt', b'x')
+            with self.assertRaises(RuntimeError):
+                zf.open('b.txt', 'w')
+        finally:
+            zf.close()
+
+    def test_settings_frozen_after_first_write(self):
+        zf = self.open_appender()
+        try:
+            handle = zf.open('a.txt', 'w')
+            # The first write handle opened successfully, so the batch
+            # settings are frozen from this point on.
+            with self.assertRaises(RuntimeError):
+                zf.setpassword(b'other')
+            handle.close()
+            with self.assertRaises(RuntimeError):
+                zf.setencryption(zipfile_aes.WZ_AES)
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+
+    def test_failed_first_write_does_not_freeze_settings(self):
+        zf = self.open_appender()
+        try:
+            # The duplicate name means no write handle was opened, so the
+            # batch settings are still changeable.
+            with self.assertRaises(ValueError):
+                zf.writestr('test.txt', b'dup')
+            zf.setpassword(b'changed')
+            zf.setencryption(zipfile_aes.WZ_AES, nbits=128)
+            zf.writestr('ok.txt', b'fine')
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.read('ok.txt', pwd=b'changed'), b'fine')
+
+    def test_duplicate_member_names_rejected(self):
+        zf = self.open_appender()
+        try:
+            # Same name as a member of the old directory.
+            with self.assertRaises(ValueError):
+                zf.writestr('test.txt', b'dup')
+            zf.writestr('new.txt', b'x')
+            # Same name as a member of this batch.
+            with self.assertRaises(ValueError):
+                zf.writestr('new.txt', b'y')
+        finally:
+            zf.close()
+
+    def test_commit_with_open_handle_fails(self):
+        zf = self.open_appender()
+        try:
+            handle = zf.open('a.txt', 'w')
+            handle.write(b'data')
+            with self.assertRaises(RuntimeError):
+                zf.commit_append()
+            handle.close()
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+
+    def test_commit_twice_and_write_after_commit_fail(self):
+        with open(TESTFN2, 'wb') as fp:
+            fp.write(b'from file')
+        zf = self.open_appender()
+        try:
+            zf.writestr('a.txt', b'x')
+            self.assertIsNone(zf.commit_append())
+            with self.assertRaises(RuntimeError):
+                zf.commit_append()
+            with self.assertRaises(RuntimeError):
+                zf.writestr('b.txt', b'y')
+            with self.assertRaises(RuntimeError):
+                zf.open('c.txt', 'w')
+            with self.assertRaises(RuntimeError):
+                zf.write(TESTFN2, 'd.txt')
+        finally:
+            zf.close()
+
+    def test_commit_on_reader_fails(self):
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            with self.assertRaises(RuntimeError):
+                zf.commit_append()
+
+    def test_single_appender_per_path(self):
+        zf = self.open_appender()
+        try:
+            with self.assertRaises(RuntimeError):
+                zipfile_aes.AESZipFile(
+                    TESTFN, 'a', transactional_append=True)
+            # A reader may still open while the appender holds the path.
+            with zipfile_aes.AESZipFile(
+                    TESTFN, 'r', transactional_append=True) as zr:
+                self.assert_old_version_visible(zr)
+        finally:
+            zf.close()
+        # Once the first appender is gone, another one may open.
+        with self.open_appender():
+            pass
+
+    def test_reader_pins_version_at_open(self):
+        zf = self.open_appender()
+        try:
+            zf.writestr('new.txt', b'new data')
+            reader = zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True)
+            try:
+                # Opened before the commit: sees the old version.
+                self.assert_old_version_visible(reader)
+                self.assertIsNone(zf.commit_append())
+                # The commit does not change this reader's version.
+                self.assert_old_version_visible(reader)
+                with self.assertRaises(KeyError):
+                    reader.getinfo('new.txt')
+            finally:
+                reader.close()
+        finally:
+            zf.close()
+        # A reader opened after the commit returns sees the whole batch.
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'new.txt'])
+            self.assertEqual(
+                zf.read('new.txt', pwd=self.BATCH_PASSWORD), b'new data')
+
+    def test_uncommitted_close_keeps_old_version(self):
+        zf = self.open_appender()
+        try:
+            zf.writestr('lost.txt', b'gone')
+        finally:
+            zf.close()  # no commit_append()
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assert_old_version_visible(zf)
+        # The next batch continues from the old version.
+        zf = self.open_appender()
+        try:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+            zf.writestr('kept.txt', b'stayed')
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'kept.txt'])
+
+    def test_process_exit_keeps_old_version(self):
+        # A process that dies mid-batch never published anything, and its
+        # death releases the appender slot. The child runs isolated, so
+        # hand it this process's import path.
+        script = (
+            "import os, sys\n"
+            "sys.path[:0] = %r\n"
+            "from pyzipper import AESZipFile, WZ_AES\n"
+            "zf = AESZipFile(sys.argv[1], 'a', transactional_append=True)\n"
+            "zf.setpassword(b'x')\n"
+            "zf.setencryption(WZ_AES)\n"
+            "zf.writestr('lost.txt', b'gone')\n"
+            "os._exit(0)\n" % (sys.path,))
+        script_helper.assert_python_ok('-c', script, TESTFN)
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assert_old_version_visible(zf)
+        # The lock died with the process: a new appender may open, and it
+        # continues from the old version.
+        zf = self.open_appender()
+        try:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+        finally:
+            zf.close()
+
+    def commit_batch(self, name, data):
+        zf = self.open_appender()
+        try:
+            zf.writestr(name, data)
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+
+    def test_torn_commit_keeps_old_version(self):
+        self.commit_batch('new.txt', b'new data')
+        # Simulate exiting in the middle of the commit's end record: the
+        # last bytes of the end-of-central-directory record never landed.
+        with open(TESTFN, 'r+b') as fp:
+            fp.truncate(os.path.getsize(TESTFN) - 5)
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assert_old_version_visible(zf)
+        # The next batch continues from the old version.
+        zf = self.open_appender()
+        try:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+        finally:
+            zf.close()
+
+    def test_commit_cut_into_directory_keeps_old_version(self):
+        self.commit_batch('new.txt', b'new data')
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            start_dir = zf.start_dir
+        # Simulate exiting after only part of the new central directory
+        # was written.
+        with open(TESTFN, 'r+b') as fp:
+            fp.truncate(start_dir + 5)
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assert_old_version_visible(zf)
+
+    def test_leftover_bytes_after_commit_keep_new_version(self):
+        self.commit_batch('new.txt', b'new data')
+        # Simulate exiting after the end record landed but before the
+        # file was truncated: stale bytes remain after the committed
+        # archive, and the new version is what readers see.
+        with open(TESTFN, 'ab') as fp:
+            fp.write(b'stale bytes from an interrupted earlier attempt')
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'new.txt'])
+            self.assertEqual(
+                zf.read('new.txt', pwd=self.BATCH_PASSWORD), b'new data')
+        # The next batch continues from the new version and its commit
+        # drops the stale bytes.
+        zf = self.open_appender()
+        try:
+            self.assertEqual(zf.namelist(), ['test.txt', 'new.txt'])
+            zf.writestr('next.txt', b'next')
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(
+                zf.namelist(), ['test.txt', 'new.txt', 'next.txt'])
+
+    def test_failed_member_write_blocks_commit(self):
+        zf = self.open_appender()
+        try:
+            handle = zf.open('broken.txt', 'w')
+            # Patch the base-class write so the transactional wrapper
+            # still runs and records the failure on the batch.
+            with mock.patch.object(
+                    zipfile._ZipWriteFile, 'write',
+                    side_effect=OSError('simulated write failure')):
+                with self.assertRaises(OSError):
+                    handle.write(b'data')
+            handle.close()
+            with self.assertRaises(RuntimeError):
+                zf.commit_append()
+        finally:
+            zf.close()
+        # The failed batch was never published; the next batch starts
+        # from the old version.
+        zf = self.open_appender()
+        try:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+            zf.writestr('ok.txt', b'fine')
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'ok.txt'])
+
+    def test_empty_batch_commit(self):
+        zf = self.open_appender()
+        try:
+            self.assertIsNone(zf.commit_append())
+        finally:
+            zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+            self.assertEqual(
+                zf.read('test.txt', pwd=self.KNOWN_GOOD_PASSWORD),
+                self.KNOWN_GOOD_CONTENT)
+
+    def test_batches_chain(self):
+        for i in range(3):
+            zf = self.open_appender()
+            try:
+                zf.writestr('batch%d.txt' % i, b'data %d' % i)
+                self.assertIsNone(zf.commit_append())
+            finally:
+                zf.close()
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(
+                zf.namelist(),
+                ['test.txt', 'batch0.txt', 'batch1.txt', 'batch2.txt'])
+            self.assertEqual(
+                zf.read('test.txt', pwd=self.KNOWN_GOOD_PASSWORD),
+                self.KNOWN_GOOD_CONTENT)
+            for i in range(3):
+                self.assertEqual(
+                    zf.read('batch%d.txt' % i, pwd=self.BATCH_PASSWORD),
+                    b'data %d' % i)
+
+    def test_scan_skips_large_junk_and_fake_end_records(self):
+        self.commit_batch('new.txt', b'new data')
+        # Simulate a large interrupted write: several megabytes of
+        # uncommitted bytes, including lookalike end-of-central-directory
+        # records, follow the committed archive.
+        fake_eocd = b'PK\x05\x06' + b'\x00' * 18
+        junk = (fake_eocd + os.urandom(1024)) * 2048
+        self.assertGreater(len(junk), 2 * 1024 * 1024)
+        with open(TESTFN, 'ab') as fp:
+            fp.write(junk)
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'new.txt'])
+            self.assertEqual(
+                zf.read('new.txt', pwd=self.BATCH_PASSWORD), b'new data')
+        # The next batch continues from the committed version and its
+        # commit drops the junk.
+        self.commit_batch('next.txt', b'next')
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(
+                zf.namelist(), ['test.txt', 'new.txt', 'next.txt'])
+
+    def test_zip64_end_record_versions(self):
+        # Rebuild the known-good archive with ZIP64 end-of-archive
+        # records: the central directory no longer sits directly before
+        # the end record, and version selection must still find it.
+        body = self.KNOWN_GOOD[:-zipfile.sizeEndCentDir]
+        cd_offset = 0x74
+        cd_size = 0x41
+        self.assertEqual(len(body), cd_offset + cd_size)
+        zip64_eocd = struct.pack(
+            '<4sQ2H2L4Q', b'PK\x06\x06', 44, 45, 45, 0, 0,
+            1, 1, cd_size, cd_offset)
+        locator = struct.pack('<4sLQL', b'PK\x06\x07', 0, len(body), 1)
+        eocd = struct.pack(
+            '<4s4H2LH', b'PK\x05\x06', 0, 0, 0xffff, 0xffff,
+            0xffffffff, 0xffffffff, 0)
+        with open(TESTFN, 'wb') as fp:
+            fp.write(body + zip64_eocd + locator + eocd)
+        # Sanity check: a plain reader accepts the rebuilt archive.
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt'])
+        with zipfile_aes.AESZipFile(
+                TESTFN, 'r', transactional_append=True) as zf:
+            self.assert_old_version_visible(zf)
+        self.commit_batch('new.txt', b'new data')
+        with zipfile_aes.AESZipFile(TESTFN) as zf:
+            self.assertEqual(zf.namelist(), ['test.txt', 'new.txt'])
+            self.assertEqual(
+                zf.read('new.txt', pwd=self.BATCH_PASSWORD), b'new data')
 
 
 if __name__ == "__main__":

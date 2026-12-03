@@ -1,4 +1,10 @@
+import io
+import os
 import struct
+import sys
+
+if sys.version_info[0:2] < (3, 6):
+    import pathlib
 
 from Cryptodome.Protocol.KDF import PBKDF2
 from Cryptodome.Cipher import AES
@@ -17,6 +23,25 @@ from .zipfile import (
     ZipFile,
     ZipInfo,
     ZipExtFile,
+    _ECD_COMMENT,
+    _ECD_COMMENT_SIZE,
+    _ECD_DISK_NUMBER,
+    _ECD_DISK_START,
+    _ECD_ENTRIES_THIS_DISK,
+    _ECD_ENTRIES_TOTAL,
+    _ECD_LOCATION,
+    _ECD_OFFSET,
+    _ECD_SIGNATURE,
+    _ECD_SIZE,
+    _EndRecData64,
+    _ZipWriteFile,
+    sizeEndCentDir,
+    sizeEndCentDir64,
+    sizeEndCentDir64Locator,
+    stringCentralDir,
+    stringEndArchive,
+    stringEndArchive64,
+    structEndArchive,
 )
 
 WZ_AES = 'WZ_AES'
@@ -402,19 +427,450 @@ class AESZipExtFile(ZipExtFile):
             super().check_integrity()
 
 
+# Block size used when scanning an archive backwards for the most recent
+# committed end-of-central-directory record.
+_TA_SCAN_BLOCK_SIZE = 1 << 20
+
+
+class _TruncatedFile:
+    """A read/seek view over *fp* that pretends the file ends at *size*.
+
+    Transactional handles use this to parse the committed prefix of an
+    archive that may have uncommitted bytes appended after it.
+    """
+
+    def __init__(self, fp, size):
+        self._fp = fp
+        self._size = size
+
+    def seek(self, offset, whence=0):
+        if whence == 2:
+            return self._fp.seek(self._size + offset, 0)
+        return self._fp.seek(offset, whence)
+
+    def read(self, n=-1):
+        pos = self._fp.tell()
+        if pos >= self._size:
+            return b''
+        if n is None or n < 0:
+            n = self._size - pos
+        else:
+            n = min(n, self._size - pos)
+        return self._fp.read(n)
+
+    def tell(self):
+        return self._fp.tell()
+
+
+def _read_validated_end_record(fp, location, filesize):
+    """Read and validate the end-of-central-directory record at *location*.
+
+    Returns the record (in the same 10-item layout as
+    ``zipfile._EndRecData``) if a complete, self-consistent
+    end-of-central-directory record sits at *location*, else None. A
+    self-consistent record describes a single-disk archive whose central
+    directory ends exactly where the record begins; this is what
+    distinguishes a committed version's record from a torn write or from
+    signature bytes that occur inside member data.
+    """
+    if location < 0 or location + sizeEndCentDir > filesize:
+        return None
+    fp.seek(location)
+    data = fp.read(sizeEndCentDir)
+    if len(data) != sizeEndCentDir:
+        return None
+    endrec = list(struct.unpack(structEndArchive, data))
+    comment_size = endrec[_ECD_COMMENT_SIZE]
+    end = location + sizeEndCentDir + comment_size
+    if end > filesize:
+        return None
+    fp.seek(location + sizeEndCentDir)
+    comment = fp.read(comment_size)
+    if len(comment) != comment_size:
+        return None
+    # Resolve ZIP64 values the same way the standard parser does.
+    try:
+        endrec = _EndRecData64(_TruncatedFile(fp, end), location - end, endrec)
+    except BadZipFile:
+        return None
+    if endrec[_ECD_DISK_NUMBER] or endrec[_ECD_DISK_START]:
+        return None
+    if endrec[_ECD_ENTRIES_THIS_DISK] != endrec[_ECD_ENTRIES_TOTAL]:
+        return None
+    concat = location - endrec[_ECD_SIZE] - endrec[_ECD_OFFSET]
+    if endrec[_ECD_SIGNATURE] == stringEndArchive64:
+        # The ZIP64 end-of-archive records sit between the central
+        # directory and this record.
+        concat -= (sizeEndCentDir64 + sizeEndCentDir64Locator)
+    if concat != 0:
+        return None
+    if endrec[_ECD_ENTRIES_TOTAL]:
+        fp.seek(endrec[_ECD_OFFSET])
+        if fp.read(len(stringCentralDir)) != stringCentralDir:
+            return None
+    # The record and its comment must not contain another end-of-central-
+    # directory signature, so that parsing the committed prefix finds
+    # exactly this record.
+    if stringEndArchive in (data + comment)[1:]:
+        return None
+    endrec.append(comment)
+    endrec.append(location)
+    return endrec
+
+
+def _find_committed_end_record(fp):
+    """Locate the most recent committed end-of-central-directory record.
+
+    A transactionally appended archive keeps every committed version's
+    central directory and end record inside the file; uncommitted bytes
+    may follow them. The version visible to a new handle is the last
+    complete, self-consistent end-of-central-directory record in the
+    file. Returns the same 10-item list as ``zipfile._EndRecData``, or
+    None if no such record exists.
+    """
+    fp.seek(0, 2)
+    filesize = fp.tell()
+    pos = filesize
+    tail = b''
+    sig_span = len(stringEndArchive) - 1
+    while pos > 0:
+        read_size = min(pos, _TA_SCAN_BLOCK_SIZE)
+        pos -= read_size
+        fp.seek(pos)
+        block = fp.read(read_size)
+        if len(block) < read_size:
+            # The file shrank underneath us (a concurrent commit truncated
+            # uncommitted bytes). Positions are absolute, so the bytes we
+            # did get are still correctly placed.
+            filesize = pos + len(block)
+        data = block + tail
+        start = data.rfind(stringEndArchive, 0, read_size + sig_span)
+        while start >= 0:
+            endrec = _read_validated_end_record(fp, pos + start, filesize)
+            if endrec is not None:
+                return endrec
+            start = data.rfind(stringEndArchive, 0, start)
+        tail = data[:sig_span]
+    return None
+
+
+def _try_lock_file(fp):
+    """Attempt an exclusive, non-blocking, process-wide lock on *fp*.
+
+    Returns True if the lock was taken. The lock is advisory and is
+    released automatically when the file descriptor is closed or the
+    process exits.
+    """
+    if os.name == 'posix':
+        import fcntl
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+    elif os.name == 'nt':
+        import msvcrt
+        try:
+            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+    # Platforms without a usable locking primitive proceed unlocked.
+    return True
+
+
+def _unlock_file(fp):
+    if os.name == 'posix':
+        import fcntl
+        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    elif os.name == 'nt':
+        import msvcrt
+        pos = fp.tell()
+        try:
+            fp.seek(0)
+            msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            fp.seek(pos)
+
+
+class _TransactionalZipWriteFile(_ZipWriteFile):
+    """A write handle that marks its batch undeliverable on any failure."""
+
+    def write(self, data):
+        try:
+            return super().write(data)
+        except Exception:
+            self._zipfile._ta_broken = True
+            raise
+
+    def close(self):
+        try:
+            super().close()
+        except Exception:
+            self._zipfile._ta_broken = True
+            raise
+
+
 class AESZipFile(ZipFile):
+    """A ZipFile that reads and writes WinZip AES encrypted members.
+
+    With ``transactional_append=True`` the archive is treated as a
+    sequence of committed batches:
+
+    * Only modes ``'r'`` and ``'a'`` are accepted, and ``file`` must be a
+      filesystem path to an existing ZIP archive; anything else raises
+      ``ValueError``.
+    * A handle opened with ``mode='r'`` pins the version that was
+      committed when it was opened: ``infolist()`` and ``open()`` keep
+      serving that version even if another process commits afterwards.
+    * A handle opened with ``mode='a'`` stages one new batch. Members
+      are written with ``open(name, 'w')``, ``write()`` and
+      ``writestr()`` as usual, but nothing becomes visible to other
+      handles until ``commit_append()`` publishes the whole batch
+      atomically. Only one appender may hold the path open at a time.
+    * Closing an appender (or the process exiting) without
+      ``commit_append()`` leaves the previously committed version
+      intact; the next handle continues from it.
+
+    See ``commit_append()`` for the batch rules.
+    """
+
     zipinfo_cls = AESZipInfo
     zipextfile_cls = AESZipExtFile
 
     # Compression methods whose members verify-first supports for now.
     verify_first_compress_types = (ZIP_STORED, ZIP_DEFLATED)
 
-    def __init__(self, *args, **kwargs):
-        encryption = kwargs.pop('encryption', None)
-        encryption_kwargs = kwargs.pop('encryption_kwargs', None)
-        super().__init__(*args, **kwargs)
+    # Transactional-append state. Class-level defaults keep close() and
+    # __del__ safe on instances whose __init__ did not complete.
+    _ta_active = False
+    _ta_committed = False
+    _ta_broken = False
+    _ta_write_started = False
+    _ta_lock_held = False
+
+    def __init__(self, file, mode="r", compression=ZIP_STORED,
+                 allowZip64=True, compresslevel=None, *,
+                 strict_timestamps=True, verify_tempdir=None,
+                 encryption=None, encryption_kwargs=None,
+                 transactional_append=False):
+        if transactional_append:
+            if mode not in ('r', 'a'):
+                raise ValueError(
+                    "transactional_append=True requires mode 'r' or 'a', "
+                    "got %r" % (mode,))
+            if sys.version_info[0:2] >= (3, 6):
+                if isinstance(file, os.PathLike):
+                    file = os.fspath(file)
+            else:
+                if isinstance(file, pathlib.PurePath):
+                    file = str(file)
+            if not isinstance(file, str):
+                raise ValueError(
+                    "transactional_append=True requires a filesystem "
+                    "path, not a file object")
+            self._ta_active = True
+            # Open as a reader first: this pins the committed version and
+            # validates the archive without the append-to-non-zip
+            # fallback that mode 'a' would otherwise apply.
+            super().__init__(
+                file, 'r', compression=compression, allowZip64=allowZip64,
+                compresslevel=compresslevel,
+                strict_timestamps=strict_timestamps,
+                verify_tempdir=verify_tempdir)
+            if mode == 'a':
+                self._ta_upgrade_to_appender()
+            self.zipwritefile_cls = _TransactionalZipWriteFile
+        else:
+            super().__init__(
+                file, mode, compression=compression, allowZip64=allowZip64,
+                compresslevel=compresslevel,
+                strict_timestamps=strict_timestamps,
+                verify_tempdir=verify_tempdir)
         self.encryption = encryption
         self.encryption_kwargs = encryption_kwargs
+
+    def _RealGetContents(self):
+        """Read in the table of contents for the ZIP file."""
+        if not self._ta_active:
+            super()._RealGetContents()
+            return
+        endrec = _find_committed_end_record(self.fp)
+        if endrec is None:
+            raise BadZipFile("File is not a zip file")
+        committed_size = (endrec[_ECD_LOCATION] + sizeEndCentDir
+                          + len(endrec[_ECD_COMMENT]))
+        # Parse the committed prefix only; uncommitted bytes that may
+        # follow it are invisible to this handle.
+        committed_view = _TruncatedFile(self.fp, committed_size)
+        real_fp, self.fp = self.fp, committed_view
+        try:
+            super()._RealGetContents()
+        finally:
+            self.fp = real_fp
+        # New members are appended after the committed archive instead of
+        # overwriting its central directory, so the previous version
+        # stays readable until the batch is committed.
+        self.start_dir = committed_size
+
+    def _ta_upgrade_to_appender(self):
+        """Switch the just-opened read handle into the single appender."""
+        new_fp = io.open(self.filename, 'r+b')
+        old_fp = self.fp
+        self.fp = new_fp
+        old_fp.close()
+        self.mode = 'a'
+        try:
+            self._ta_acquire_lock()
+        except Exception:
+            fp = self.fp
+            self.fp = None
+            self._fpclose(fp)
+            raise
+        self.fp.seek(self.start_dir)
+
+    def _ta_acquire_lock(self):
+        if _try_lock_file(self.fp):
+            self._ta_lock_held = True
+            return
+        raise RuntimeError(
+            "another transactional appender already has %r open"
+            % (self.filename,))
+
+    def _ta_check_batch_writable(self):
+        if self.mode != 'a':
+            return
+        if self._ta_committed:
+            raise RuntimeError(
+                "cannot write to a transactional append batch after "
+                "commit_append(); open a new appender for the next batch")
+        if not self.pwd:
+            raise RuntimeError(
+                "transactional append requires a password; call "
+                "setpassword() before writing")
+        if self.encryption != WZ_AES:
+            raise RuntimeError(
+                "transactional append requires %s encryption; call "
+                "setencryption(WZ_AES, ...) before writing" % (WZ_AES,))
+
+    def setpassword(self, pwd):
+        """Set default password for encrypted files."""
+        if self._ta_active and self._ta_write_started:
+            raise RuntimeError(
+                "cannot call setpassword() after the first write handle "
+                "of a transactional append batch was opened")
+        super().setpassword(pwd)
+
+    def setencryption(self, encryption, **kwargs):
+        if self._ta_active and self._ta_write_started:
+            raise RuntimeError(
+                "cannot call setencryption() after the first write "
+                "handle of a transactional append batch was opened")
+        super().setencryption(encryption, **kwargs)
+
+    def _open_to_write(self, zinfo, force_zip64=False, pwd=None):
+        if not self._ta_active:
+            return super()._open_to_write(
+                zinfo, force_zip64=force_zip64, pwd=pwd)
+        self._ta_check_batch_writable()
+        handle = super()._open_to_write(
+            zinfo, force_zip64=force_zip64, pwd=pwd)
+        # The batch password and encryption settings are frozen once the
+        # first write handle opened successfully.
+        self._ta_write_started = True
+        return handle
+
+    def _writecheck(self, zinfo):
+        """Check for errors before writing a file to the archive."""
+        if self._ta_active and zinfo.filename in self.NameToInfo:
+            raise ValueError(
+                "duplicate name %r: a transactional append batch cannot "
+                "replace or repeat archive members" % (zinfo.filename,))
+        super()._writecheck(zinfo)
+
+    def write(self, filename, arcname=None,
+              compress_type=None, compresslevel=None):
+        """Put the bytes from filename into the archive under the name
+        arcname."""
+        if self._ta_active:
+            self._ta_check_batch_writable()
+        return super().write(
+            filename, arcname, compress_type=compress_type,
+            compresslevel=compresslevel)
+
+    def commit_append(self):
+        """Publish the staged batch atomically and return None.
+
+        Every member whose write handle was closed (with its encryption
+        authentication trailer written out) becomes visible to newly
+        opened handles as one unit. A handle that exits or is closed
+        without committing leaves the previously committed version
+        untouched; a handle that exits *during* this call leaves either
+        the complete previous version or the complete new version
+        behind.
+
+        Raises RuntimeError if a write handle is still open, if a member
+        write failed during this batch, or if this batch was already
+        committed.
+        """
+        if not self._ta_active or self.mode != 'a':
+            raise RuntimeError(
+                "commit_append() requires an AESZipFile opened with "
+                "mode='a' and transactional_append=True")
+        if self._ta_committed:
+            raise RuntimeError(
+                "this transactional append batch was already committed")
+        if self.fp is None:
+            raise RuntimeError(
+                "attempt to commit a transactional append batch that "
+                "was already closed")
+        if self._writing:
+            raise RuntimeError(
+                "cannot commit a transactional append batch while a "
+                "writing handle is open; close the writing handle first")
+        if self._ta_broken:
+            raise RuntimeError(
+                "cannot commit a transactional append batch: a member "
+                "write failed during this batch")
+        with self._lock:
+            # Flush the staged member data before publishing the new
+            # central directory over it.
+            self.fp.seek(self.start_dir)
+            self.fp.flush()
+            os.fsync(self.fp.fileno())
+            self._write_end_record()
+            # Drop any bytes left over from an interrupted earlier
+            # attempt, so the committed archive ends at its end record.
+            self.fp.truncate()
+            self.fp.flush()
+            os.fsync(self.fp.fileno())
+        self._ta_committed = True
+        return None
+
+    def close(self):
+        """Close the file.
+
+        Unlike a plain ZipFile, a transactional appender never writes
+        the central directory here: only commit_append() publishes a
+        batch. Closing without committing discards the staged batch.
+        """
+        if not self._ta_active:
+            super().close()
+            return
+        if self.fp is None:
+            return
+        if self._writing:
+            raise ValueError("Can't close the ZIP file while there is "
+                             "an open writing handle on it. "
+                             "Close the writing handle before closing "
+                             "the zip.")
+        fp = self.fp
+        self.fp = None
+        try:
+            if self._ta_lock_held:
+                _unlock_file(fp)
+        except Exception:
+            pass
+        self._ta_lock_held = False
+        self._fpclose(fp)
 
     def _verify_first_check_supported(self, zinfo):
         if zinfo.wz_aes_version is None:

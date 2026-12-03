@@ -4,6 +4,17 @@ History
 
 Unreleased
 ----------
+* Add ``transactional_append=True`` to ``AESZipFile`` for batched,
+  all-or-nothing appends to an existing archive. An appender opened with
+  ``mode='a'`` stages one batch of AES-encrypted members (password and
+  encryption parameters are set per batch with ``setpassword()`` and
+  ``setencryption()`` before the first write) and publishes it atomically
+  with the new ``commit_append()``; a handle opened with ``mode='r'`` pins
+  the committed version current at open. Closing or exiting without a
+  commit leaves the previously committed version intact, exiting during a
+  commit leaves a complete old or new version, only one appender may hold
+  the path at a time, and existing members are never copied. Omitting the
+  switch keeps the existing behaviour.
 * Add ``verify_first=True`` to ``AESZipFile.open()``/``read()``. When set, the
   whole member is authenticated (WinZip AES HMAC, plus the version-appropriate
   CRC) before a handle is returned, so callers that hand plaintext to a parser

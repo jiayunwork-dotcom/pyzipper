@@ -89,6 +89,68 @@ This mode currently supports AE-1 and AE-2 members compressed with
 existing behaviour, including when errors are reported.
 
 
+Transactional append (``transactional_append``)
+-----------------------------------------------
+
+Collectors that append log lines to an AES zip in batches can publish each
+batch atomically, so a reader in another process always sees a complete
+version of the archive — even if the collector exits in the middle of a
+write:
+
+.. code-block:: python
+
+   import pyzipper
+
+   # The collector: stage one batch and publish it atomically.
+   with pyzipper.AESZipFile('logs.zip', 'a', transactional_append=True) as zf:
+       zf.setpassword(batch_password)                 # before the first write
+       zf.setencryption(pyzipper.WZ_AES, nbits=256)   # before the first write
+       zf.writestr('logs/0001.log', b'...')
+       with zf.open('logs/0002.log', 'w') as fh:
+           fh.write(b'...')
+       zf.commit_append()   # the whole batch becomes visible at once
+
+   # A reader in another process: sees one committed version, pinned at open.
+   with pyzipper.AESZipFile('logs.zip', 'r', transactional_append=True) as zf:
+       zf.setpassword(batch_password)
+       for info in zf.infolist():
+           ...
+
+Rules:
+
+* ``transactional_append=True`` targets an existing zip file at a filesystem
+  path. Only modes ``'r'`` and ``'a'`` are accepted; other modes and file
+  objects raise ``ValueError``.
+* Before the first write of a batch, set the batch password with
+  ``setpassword()`` and the encryption parameters with
+  ``setencryption(pyzipper.WZ_AES, ...)``; writing without either raises
+  ``RuntimeError``. Once the first write handle has opened, both methods
+  raise ``RuntimeError``.
+* A member counts towards the batch only once its write handle was closed
+  and its AES authentication trailer was written. Names that collide with
+  the old directory or with another member of the batch raise
+  ``ValueError``.
+* ``commit_append()`` returns ``None`` on success. It raises
+  ``RuntimeError`` if a write handle is still open, if a member write
+  failed during the batch, or if the batch was already committed; writing
+  after the commit raises ``RuntimeError`` as well. Close the handle and
+  open a new one for the next batch.
+* Only one appender may hold the path open at a time; a second one raises
+  ``RuntimeError``. Readers are never blocked.
+* A reader pins the committed version current at open: ``infolist()`` and
+  ``open()`` keep serving that version. A reader opened before a commit
+  sees the old version; one opened after the commit returns sees the whole
+  new batch.
+* Closing (or exiting) without ``commit_append()`` leaves the previously
+  committed version visible. Exiting *during* the commit leaves either the
+  complete old or the complete new version. The next appender continues
+  from the visible version.
+* Committed archives open with a plain ``AESZipFile``; old members are
+  never rewritten or copied when appending.
+
+Omitting ``transactional_append`` keeps the existing behaviour unchanged.
+
+
 CRC32 Values
 ------------
 From pyzipper v0.4.0 onwards, no CRC32 values are included in the file headers
