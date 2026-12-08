@@ -1745,6 +1745,24 @@ class _ZipWriteFile(io.BufferedIOBase):
         self._file_size = 0
         self._compress_size = 0
         self._crc = 0
+        self._spool = None
+
+        if (
+            encrypter is not None
+            and not zf._seekable
+            and encrypter.defer_header_write(zinfo)
+        ):
+            # The local file header records the AES version, which for
+            # this member is decided by the number of uncompressed bytes
+            # written. The header cannot be rewritten on an unseekable
+            # stream, so spool the encrypted member data to a temporary
+            # file and write the header once the version is decided.
+            self._spool = tempfile.TemporaryFile()
+            # From this point onwards, we have likely altered the
+            # contents of the file.
+            self._zipfile._didModify = True
+            self._zipfile._writing = True
+            return
 
         self.write_local_header()
 
@@ -1771,6 +1789,23 @@ class _ZipWriteFile(io.BufferedIOBase):
         self._compress_size += len(buf)
         self._fileobj.write(buf)
 
+    def _flush_member_header(self):
+        """Write the deferred local file header and spooled member data.
+
+        The AES version is decided from the number of uncompressed bytes
+        written to the member; once the local file header is on the
+        stream the version can no longer be changed.
+        """
+        spool = self._spool
+        self._spool = None
+        self._zinfo.file_size = self._file_size
+        self._encrypter.update_zipinfo(self._zinfo)
+        self.write_local_header()
+        self.write_encryption_header()
+        spool.seek(0)
+        shutil.copyfileobj(spool, self._fileobj, 1024 * 64)
+        spool.close()
+
     def write(self, data):
         if self.closed:
             raise ValueError('I/O operation on closed file.')
@@ -1782,7 +1817,12 @@ class _ZipWriteFile(io.BufferedIOBase):
         if self._encrypter:
             data = self._encrypter.encrypt(data)
         self._compress_size += len(data)
-        self._fileobj.write(data)
+        if self._spool is not None:
+            self._spool.write(data)
+            if self._encrypter.version_decided(self._file_size):
+                self._flush_member_header()
+        else:
+            self._fileobj.write(data)
         return nbytes
 
     def close(self):
@@ -1798,6 +1838,10 @@ class _ZipWriteFile(io.BufferedIOBase):
             buf = self._encrypter.encrypt(buf)
             buf += self._encrypter.flush()
         self._compress_size += len(buf)
+        if self._spool is not None:
+            # The member stayed below the size that decides the AES
+            # version mid-stream; write the deferred header now.
+            self._flush_member_header()
         self._fileobj.write(buf)
         self._zinfo.compress_size = self._compress_size
         self._zinfo.CRC = self._crc

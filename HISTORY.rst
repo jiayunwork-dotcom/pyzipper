@@ -4,6 +4,15 @@ History
 
 Unreleased
 ----------
+* Fix conditional CRC (``conditionally_include_crc=True``) AES version
+  selection for ``ZIP_STORED`` and ``ZIP_DEFLATED`` members: the AE version
+  is now chosen by the number of uncompressed bytes actually written, so
+  ``open(name, 'w')``, ``write()`` and ``writestr()`` agree with each other
+  regardless of stream seekability, write chunking, or a prefilled
+  ``ZipInfo.file_size``. On unseekable streams the local file header write
+  is deferred (encrypted member data is spooled to a temporary file) until
+  the version is decided, keeping the local file header and the central
+  directory consistent.
 * Add ``verify_first=True`` to ``AESZipFile.open()``/``read()``. When set, the
   whole member is authenticated (WinZip AES HMAC, plus the version-appropriate
   CRC) before a handle is returned, so callers that hand plaintext to a parser

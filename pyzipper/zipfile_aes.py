@@ -118,6 +118,26 @@ class BaseZipEncrypter:
             '`encryption_header`.'
         )
 
+    def defer_header_write(self, zipinfo):
+        """Whether writing the local file header may be deferred.
+
+        When True and the destination stream is unseekable, the local
+        file header and encryption header are not written when the
+        member is opened. Instead the encrypted member data is spooled
+        to a temporary file until `version_decided` reports that the
+        AES version is settled, or the member is closed.
+        """
+        return False
+
+    def version_decided(self, file_size):
+        """Whether the AES version is settled for the member.
+
+        Only consulted when `defer_header_write` returned True.
+        `file_size` is the number of uncompressed bytes written to the
+        member so far.
+        """
+        return True
+
     def flush(self):
         return b''
 
@@ -237,10 +257,24 @@ class AESZipEncrypter(BaseZipEncrypter):
         zipinfo.wz_aes_strength = self.aes_strength
         zipinfo.wz_aes_version = self.compute_aes_version(zipinfo)
 
+    def defer_header_write(self, zipinfo):
+        # With conditional CRCs, the AES version of STORED and DEFLATED
+        # members is chosen by the number of uncompressed bytes actually
+        # written, which is only known once enough (or all) of the
+        # member data has been written.
+        return bool(
+            self.conditionally_include_crc
+            and zipinfo.compress_type in (ZIP_STORED, ZIP_DEFLATED)
+        )
+
+    def version_decided(self, file_size):
+        return file_size >= self.min_bytes_to_include_crc
+
     def finalize_zipinfo(self, zipinfo):
-        # If we can't seek back, we have to keep the aes version we specified
-        # when the local file header was written. If the file size is unknown,
-        # this should be ae-2
+        # If we can't seek back, we have to keep the aes version that was
+        # written to the local file header. For members whose header write
+        # was deferred (see `defer_header_write`), the version was decided
+        # from the actual member size before the header was written.
         if not zipinfo.use_datadescripter:
             # We can go back and change the aes version we specified earlier.
             zipinfo.wz_aes_version = self.compute_aes_version(zipinfo)

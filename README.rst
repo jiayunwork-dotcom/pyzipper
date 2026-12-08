@@ -124,6 +124,25 @@ following code:
 The lowest number of bytes ``min_bytes_to_include_crc`` may be set to is
 ``20``, as in `WZ AES FAQ`_.
 
+When conditional CRCs are enabled, ``ZIP_STORED`` and ``ZIP_DEFLATED``
+file members are assigned an AES vendor version by the number of
+uncompressed bytes actually written to the member: members with at least
+``min_bytes_to_include_crc`` bytes are written as AE-1 (the plaintext
+CRC32 is recorded in the central directory, and in the data descriptor or
+local file header, depending on whether a data descriptor is used), while
+smaller members are written as AE-2 (all of these CRC fields are zero).
+The decision is made the same way whether the member is added with
+``writestr()``, ``write()``, or streamed through ``open(name, 'w')``; it
+does not depend on whether the output stream is seekable, how the writes
+are chunked, or any ``ZipInfo.file_size`` value filled in beforehand.
+When the destination stream does not support seeking, the local file
+header is held back and the encrypted member data is spooled to a
+temporary file until enough data has been written to settle the version
+(or the member is closed), so the local file header and the central
+directory always record the same AES version. Calling ``setencryption()``
+or ``setpassword()`` while a member is open for writing only affects
+members opened afterwards.
+
 
 AES Strength
 ------------

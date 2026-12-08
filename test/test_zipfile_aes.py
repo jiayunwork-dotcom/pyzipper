@@ -7,6 +7,7 @@ import time
 import tracemalloc
 import unittest
 from random import randint, random
+from unittest import mock
 
 from test.support import unlink
 from .test_zipfile import (
@@ -523,14 +524,14 @@ class WZAESTests(unittest.TestCase):
                 self.assertEqual(dd_crc, 0)
 
     def test_datadescriptor_unknown_size(self):
-        """Files of initially unknown sizes written to unseekable archives use ae-2"""
+        """Members of initially unknown size on unseekable archives pick the
+        AES version by the number of uncompressed bytes actually written."""
         fid = io.BytesIO()
         unseek_fid = Unseekable(fid)
         pwd = b'passwd'
         content_fname = 'test.txt'
-        # content length of 40 should use ae-1 when using conditionally written
-        # CRC but because we initially don't know the size, we default to ae-2
-        # and can't change that later due to the file being unseekable.
+        # The size is unknown when the member is opened; the version must be
+        # decided from the 40 bytes actually written, not the initial 0.
         content = b"a" * 40
         with zipfile_aes.AESZipFile(unseek_fid, "w") as zipfp:
             zipfp.setpassword(pwd)
@@ -545,13 +546,13 @@ class WZAESTests(unittest.TestCase):
         with zipfile_aes.AESZipFile(fid) as zipfp:
             zinfo = zipfp.NameToInfo[content_fname]
             zipfp.setpassword(pwd)
-            self.assertEqual(zinfo.wz_aes_version, zipfile_aes.WZ_AES_V2)
-            self.assertEqual(zinfo.CRC, 0)
+            self.assertEqual(zinfo.wz_aes_version, zipfile_aes.WZ_AES_V1)
+            self.assertEqual(zinfo.CRC, zipfile.crc32(content))
             read_content = zipfp.read(content_fname)
             self.assertEqual(content, read_content)
 
         dd_crc, dd_compress_size, dd_filesize = self.read_datadescripter(fid, zinfo)
-        self.assertEqual(dd_crc, 0)
+        self.assertEqual(dd_crc, zipfile.crc32(content))
 
     def test_datadescriptor_conditional_crc(self):
         fid = io.BytesIO()
@@ -587,6 +588,268 @@ class WZAESTests(unittest.TestCase):
                     self.assertEqual(dd_crc, 0)
                 else:
                     self.assertEqual(dd_crc, zipfile.crc32(content))
+
+    def read_local_header(self, fid, zinfo):
+        """Return (crc, wz_aes_version) recorded in the local file header."""
+        fid.seek(zinfo.header_offset)
+        fheader_bytes = fid.read(zipfile.sizeFileHeader)
+        if len(fheader_bytes) != zipfile.sizeFileHeader:
+            raise zipfile.BadZipFile("Truncated file header")
+        fheader = struct.unpack(zipfile.structFileHeader, fheader_bytes)
+        if fheader[zipfile._FH_SIGNATURE] != zipfile.stringFileHeader:
+            raise zipfile.BadZipFile("Bad magic number for file header")
+        crc = fheader[zipfile._FH_CRC]
+        fid.seek(fheader[zipfile._FH_FILENAME_LENGTH], os.SEEK_CUR)
+        extra = fid.read(fheader[zipfile._FH_EXTRA_FIELD_LENGTH])
+        wz_aes_version = None
+        while extra:
+            header_id, datasize = struct.unpack('<HH', extra[:4])
+            if header_id == zipfile_aes.EXTRA_WZ_AES:
+                wz_aes_version = struct.unpack('<H', extra[4:6])[0]
+            extra = extra[datasize + 4:]
+        return crc, wz_aes_version
+
+    def write_conditional_crc_member(self, fid, content, compress_type,
+                                     entry_point, min_bytes=20,
+                                     prefilled_file_size=None):
+        """Write one conditional-CRC member to the archive opened on fid."""
+        with zipfile_aes.AESZipFile(
+                fid, "w", compression=compress_type) as zipfp:
+            zipfp.setpassword(b'passwd')
+            zipfp.setencryption(
+                zipfile_aes.WZ_AES,
+                conditionally_include_crc=True,
+                min_bytes_to_include_crc=min_bytes,
+            )
+            if entry_point == 'open':
+                with zipfp.open('test.txt', 'w') as zfout:
+                    zfout.write(content)
+            elif entry_point == 'write':
+                with open(TESTFN2, 'wb') as f:
+                    f.write(content)
+                zipfp.write(TESTFN2, 'test.txt')
+            elif entry_point == 'writestr':
+                zipfp.writestr('test.txt', content)
+            elif entry_point == 'open_info':
+                zinfo = zipfile_aes.AESZipInfo('test.txt')
+                zinfo.compress_type = compress_type
+                if prefilled_file_size is not None:
+                    zinfo.file_size = prefilled_file_size
+                with zipfp.open(zinfo, 'w') as zfout:
+                    zfout.write(content)
+            else:
+                raise ValueError(entry_point)
+
+    def check_conditional_crc_member(self, fid, content, seekable):
+        """Assert version, CRC placement and round-trip for the member."""
+        expected_crc = zipfile.crc32(content)
+        with zipfile_aes.AESZipFile(fid) as zipfp:
+            zinfo = zipfp.NameToInfo['test.txt']
+            zipfp.setpassword(b'passwd')
+            if len(content) >= 20:
+                self.assertEqual(
+                    zinfo.wz_aes_version, zipfile_aes.WZ_AES_V1)
+                self.assertEqual(zinfo.CRC, expected_crc)
+            else:
+                self.assertEqual(
+                    zinfo.wz_aes_version, zipfile_aes.WZ_AES_V2)
+                self.assertEqual(zinfo.CRC, 0)
+            self.assertEqual(zipfp.read('test.txt'), content)
+
+        local_crc, local_version = self.read_local_header(fid, zinfo)
+        # The local file header and the central directory must agree.
+        self.assertEqual(local_version, zinfo.wz_aes_version)
+        if zinfo.use_datadescripter:
+            self.assertFalse(seekable)
+            # With a data descriptor the local header CRC stays zero and
+            # the descriptor carries the CRC (zero for AE-2).
+            self.assertEqual(local_crc, 0)
+            dd_crc, _, _ = self.read_datadescripter(fid, zinfo)
+            if zinfo.wz_aes_version == zipfile_aes.WZ_AES_V1:
+                self.assertEqual(dd_crc, expected_crc)
+            else:
+                self.assertEqual(dd_crc, 0)
+        else:
+            self.assertTrue(seekable)
+            if zinfo.wz_aes_version == zipfile_aes.WZ_AES_V1:
+                self.assertEqual(local_crc, expected_crc)
+            else:
+                self.assertEqual(local_crc, 0)
+
+    def test_conditional_crc_entry_points_agree(self):
+        """open(), write() and writestr() judge the AES version by the
+        uncompressed bytes actually written, whatever the stream type."""
+        self.addCleanup(unlink, TESTFN2)
+        for compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for size in (0, 1, 19, 20, 21, 200, 1000):
+                content = b"a" * size
+                versions = {}
+                for entry_point in ('open', 'write', 'writestr'):
+                    for seekable in (True, False):
+                        with self.subTest(
+                                f"{compress_type}: {entry_point} "
+                                f"seekable={seekable} length: {size}"):
+                            fid = io.BytesIO()
+                            out_fid = fid if seekable else Unseekable(fid)
+                            self.write_conditional_crc_member(
+                                out_fid, content, compress_type, entry_point)
+                            self.check_conditional_crc_member(
+                                fid, content, seekable)
+                            with zipfile_aes.AESZipFile(
+                                    io.BytesIO(fid.getvalue())) as zipfp:
+                                versions[(entry_point, seekable)] = (
+                                    zipfp.NameToInfo['test.txt']
+                                    .wz_aes_version)
+                self.assertEqual(len(set(versions.values())), 1, versions)
+
+    def test_conditional_crc_prefilled_file_size_ignored(self):
+        """A prefilled ZipInfo.file_size must not change the judgment."""
+        for seekable in (True, False):
+            for prefilled, written in ((0, 40), (19, 40), (1000, 40),
+                                       (40, 10), (20, 10)):
+                with self.subTest(
+                        f"seekable={seekable} prefilled={prefilled} "
+                        f"written={written}"):
+                    content = b"a" * written
+                    fid = io.BytesIO()
+                    out_fid = fid if seekable else Unseekable(fid)
+                    self.write_conditional_crc_member(
+                        out_fid, content, zipfile.ZIP_DEFLATED, 'open_info',
+                        prefilled_file_size=prefilled)
+                    self.check_conditional_crc_member(fid, content, seekable)
+
+    def test_conditional_crc_chunked_writes(self):
+        """The version is decided by the total bytes written, not by how
+        the writes are chunked."""
+        for seekable in (True, False):
+            for chunk_size in (1, 3, 7, 64):
+                with self.subTest(
+                        f"seekable={seekable} chunk_size={chunk_size}"):
+                    content = b"a" * 40
+                    fid = io.BytesIO()
+                    out_fid = fid if seekable else Unseekable(fid)
+                    with zipfile_aes.AESZipFile(out_fid, "w") as zipfp:
+                        zipfp.setpassword(b'passwd')
+                        zipfp.setencryption(
+                            zipfile_aes.WZ_AES,
+                            conditionally_include_crc=True,
+                            min_bytes_to_include_crc=20,
+                        )
+                        with zipfp.open('test.txt', 'w') as zfout:
+                            for i in range(0, len(content), chunk_size):
+                                zfout.write(content[i:i + chunk_size])
+                    self.check_conditional_crc_member(fid, content, seekable)
+
+    def test_encryption_change_after_open_affects_later_members_only(self):
+        """setencryption()/setpassword() called while a member is open only
+        affect members opened afterwards."""
+        fid = io.BytesIO()
+        with zipfile_aes.AESZipFile(Unseekable(fid), "w") as zipfp:
+            zipfp.setpassword(b'first')
+            zipfp.setencryption(
+                zipfile_aes.WZ_AES,
+                conditionally_include_crc=True,
+                min_bytes_to_include_crc=20,
+            )
+            first_member = zipfp.open('first.txt', 'w')
+            # Reconfigure while the first member is still open.
+            zipfp.setpassword(b'second')
+            zipfp.setencryption(zipfile_aes.WZ_AES)
+            first_member.write(b"a" * 40)
+            first_member.close()
+            zipfp.writestr('second.txt', b"b" * 40)
+
+        with zipfile_aes.AESZipFile(fid) as zipfp:
+            first = zipfp.NameToInfo['first.txt']
+            second = zipfp.NameToInfo['second.txt']
+            # The first member kept the conditional-CRC configuration and
+            # password that were in effect when it was opened.
+            self.assertEqual(first.wz_aes_version, zipfile_aes.WZ_AES_V1)
+            self.assertEqual(first.CRC, zipfile.crc32(b"a" * 40))
+            self.assertEqual(zipfp.read('first.txt', pwd=b'first'), b"a" * 40)
+            # The second member uses the new configuration and password.
+            self.assertEqual(second.wz_aes_version, zipfile_aes.WZ_AES_V2)
+            self.assertEqual(second.CRC, 0)
+            self.assertEqual(zipfp.read('second.txt', pwd=b'second'), b"b" * 40)
+
+    def test_member_data_written_to_stream_on_member_close(self):
+        """Closing the member handle flushes the whole member to the
+        destination stream, before the archive itself is closed."""
+        fid = io.BytesIO()
+        zipfp = zipfile_aes.AESZipFile(Unseekable(fid), "w")
+        try:
+            zipfp.setpassword(b'passwd')
+            zipfp.setencryption(
+                zipfile_aes.WZ_AES,
+                conditionally_include_crc=True,
+                min_bytes_to_include_crc=20,
+            )
+            content = b"a" * 40
+            with zipfp.open('test.txt', 'w') as zfout:
+                zfout.write(content)
+            zinfo = zipfp.filelist[-1]
+            written = fid.getvalue()
+            self.assertEqual(written[:4], zipfile.stringFileHeader)
+            fheader = struct.unpack(
+                zipfile.structFileHeader, written[:zipfile.sizeFileHeader])
+            header_len = (
+                zipfile.sizeFileHeader
+                + fheader[zipfile._FH_FILENAME_LENGTH]
+                + fheader[zipfile._FH_EXTRA_FIELD_LENGTH]
+            )
+            # local header + encrypted member data + data descriptor
+            self.assertEqual(
+                len(written), header_len + zinfo.compress_size + 16)
+            dd_sig, dd_crc, dd_compress_size, dd_file_size = struct.unpack(
+                '<LLLL', written[-16:])
+            self.assertEqual(dd_sig, zipfile._DD_SIGNATURE)
+            self.assertEqual(dd_crc, zipfile.crc32(content))
+            self.assertEqual(dd_compress_size, zinfo.compress_size)
+            self.assertEqual(dd_file_size, len(content))
+        finally:
+            zipfp.close()
+
+        with zipfile_aes.AESZipFile(io.BytesIO(fid.getvalue())) as zf:
+            zf.setpassword(b'passwd')
+            self.assertEqual(zf.read('test.txt'), content)
+
+    def test_write_spool_holds_ciphertext_only(self):
+        """The temporary file backing a deferred header write must never
+        hold plaintext member data."""
+        marker = b'UNMISTAKABLE-PLAINTEXT-MARKER'
+        tmpdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmpdir, ignore_errors=True)
+
+        def named_temporary_file(*args, **kwargs):
+            return tempfile.NamedTemporaryFile(dir=tmpdir)
+
+        for compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with self.subTest(compression=compress_type):
+                fid = io.BytesIO()
+                with mock.patch.object(zipfile.tempfile, 'TemporaryFile',
+                                       named_temporary_file):
+                    with zipfile_aes.AESZipFile(
+                            Unseekable(fid), "w",
+                            compression=compress_type) as zipfp:
+                        zipfp.setpassword(b'passwd')
+                        zipfp.setencryption(
+                            zipfile_aes.WZ_AES,
+                            conditionally_include_crc=True,
+                            min_bytes_to_include_crc=8 * 1024 * 1024,
+                        )
+                        with zipfp.open('plain.bin', 'w') as zfout:
+                            zfout.write(marker * 1000)
+                            # The member data is waiting on the version
+                            # decision in the temporary file.
+                            spooled = os.listdir(tmpdir)
+                            self.assertTrue(spooled)
+                            for name in spooled:
+                                with open(os.path.join(tmpdir, name),
+                                          'rb') as f:
+                                    self.assertNotIn(marker, f.read())
+                with zipfile_aes.AESZipFile(fid) as zipfp:
+                    zipfp.setpassword(b'passwd')
+                    self.assertEqual(zipfp.read('plain.bin'), marker * 1000)
 
     def do_test_aes_strength(self, nbits):
         """Providing an `nbits` encryption kwarg changes the encryption strength.
@@ -1576,6 +1839,69 @@ class WZAESVerifyFirstIsolationTests(unittest.TestCase):
             handle.close()
         finally:
             zf.close()
+
+
+@requires_pycrypto
+class WZAESConditionalCRCMemoryTests(unittest.TestCase):
+    """Conditional-CRC writes to unseekable streams stay memory-bounded.
+
+    The AES version of a 16 MiB member is decided against an 8 MiB
+    threshold while the member is streamed to an unseekable disk file;
+    the encrypted member data waiting on the version decision must be
+    spooled to a temporary file, not held in memory.
+    """
+
+    pwd = b'memory test'
+    chunk = 64 * 1024
+    threshold = 8 * 1024 * 1024
+    member_size = 16 * 1024 * 1024
+    limit = 4 * 1024 * 1024
+
+    def _write_member(self, compression):
+        # The block is built before the traced region; writing it must
+        # not accumulate per-write data in memory.
+        block = os.urandom(self.chunk)
+        fd, path = tempfile.mkstemp()
+        os.close(fd)
+        try:
+            with open(path, 'wb') as raw:
+                zf = zipfile_aes.AESZipFile(
+                    Unseekable(raw), 'w', compression=compression)
+                try:
+                    zf.setpassword(self.pwd)
+                    zf.setencryption(
+                        zipfile_aes.WZ_AES,
+                        conditionally_include_crc=True,
+                        min_bytes_to_include_crc=self.threshold,
+                    )
+                    tracemalloc.start()
+                    try:
+                        base = tracemalloc.get_traced_memory()[0]
+                        handle = zf.open('big.bin', 'w')
+                        for _ in range(self.member_size // self.chunk):
+                            handle.write(block)
+                        handle.close()
+                        peak = tracemalloc.get_traced_memory()[1]
+                    finally:
+                        tracemalloc.stop()
+                finally:
+                    zf.close()
+            self.assertLessEqual(peak - base, self.limit)
+            with zipfile_aes.AESZipFile(path) as zf:
+                zf.setpassword(self.pwd)
+                zinfo = zf.NameToInfo['big.bin']
+                self.assertEqual(
+                    zinfo.wz_aes_version, zipfile_aes.WZ_AES_V1)
+                self.assertEqual(zinfo.file_size, self.member_size)
+                self.assertEqual(zf.read('big.bin'),
+                                 block * (self.member_size // self.chunk))
+        finally:
+            unlink(path)
+
+    def test_conditional_crc_write_bounded_memory(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with self.subTest(compression=compression):
+                self._write_member(compression)
 
 
 @requires_pycrypto
